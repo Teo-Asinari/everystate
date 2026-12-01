@@ -253,6 +253,10 @@ struct ChunkOut {
     by_group: Vec<Vec<(u64, u32)>>,
     /// id mode: the candidates as numbers (`Dict`), `nv` per entry, instead of `bytes`
     nums: Vec<u32>,
+    /// `-coverage`: the action of every successor generated, new or not, state by state; and per state
+    /// how many (alongside `src`, so that a merge that takes the first states of a chunk counts theirs)
+    acts: Vec<u32>,
+    nacts: Vec<u32>,
 }
 /// Who found each fingerprint first in a level, as far as the workers can tell while they expand it
 /// (id mode, `Par::level_ids`): fingerprint -> the smallest position (state of the level, successor)
@@ -399,6 +403,8 @@ struct Flags {
     record: bool,
     /// ... and the successor states themselves (liveness under VIEW or SYMMETRY)
     keep_states: bool,
+    /// `-coverage`: report the action of every successor (`ChunkOut::acts`)
+    coverage: bool,
 }
 
 /// The host of a worker's evaluator: nothing may be read from or written to the outside by a worker.
@@ -482,7 +488,7 @@ fn worker_main(factory: Arc<dyn Fn() -> R<Model> + Send + Sync>, flags: Flags, r
             return;
         }
     };
-    let ck = Checker::new(&model, crate::checker::CheckOptions { check_deadlock: flags.check_deadlock, record_graph: false, lncheck: crate::checker::LnCheck::Final, par: None, store: None });
+    let ck = Checker::new(&model, crate::checker::CheckOptions { check_deadlock: flags.check_deadlock, record_graph: false, lncheck: crate::checker::LnCheck::Final, par: None, store: None, coverage: false });
     if let Some(what) = take_impure() {
         let _ = tx.send(FromWorker::Ready(Err(format!("loading the specification uses {}", what))));
         return;
@@ -531,7 +537,7 @@ fn worker_main(factory: Arc<dyn Fn() -> R<Model> + Send + Sync>, flags: Flags, r
                     break;
                 }
                 let end = (start + job.chunk).min(n);
-                let mut out = ChunkOut { start, done: 0, event: None, src: Vec::with_capacity(end - start), ent: vec![], bytes: vec![], by_group: if idmode { vec![vec![]; CLAIM_GROUPS] } else { vec![] }, nums: vec![] };
+                let mut out = ChunkOut { start, done: 0, event: None, src: Vec::with_capacity(end - start), ent: vec![], bytes: vec![], by_group: if idmode { vec![vec![]; CLAIM_GROUPS] } else { vec![] }, nums: vec![], acts: vec![], nacts: vec![] };
                 for i in start..end {
                     if i > job.stop.load(Ordering::Relaxed) {
                         break;
@@ -678,6 +684,10 @@ fn expand(ck: &Checker, s: &StateRef, sb: &[u8], lvl: u32, fps: &FpSet, local: &
             return Some(Event::Check);
         }
         out.src.push((acts.len() as u64 + extra, (out.ent.len() - first) as u32));
+        if flags.coverage {
+            out.acts.extend_from_slice(acts);
+            out.nacts.push(acts.len() as u32);
+        }
         return None;
     }
     if ck.successors(s, succs, acts).is_err() {
@@ -746,6 +756,10 @@ fn expand(ck: &Checker, s: &StateRef, sb: &[u8], lvl: u32, fps: &FpSet, local: &
         return Some(Event::Check);
     }
     out.src.push((succs.len() as u64 + extra, (out.ent.len() - first) as u32));
+    if flags.coverage {
+        out.acts.extend_from_slice(acts);
+        out.nacts.push(acts.len() as u32);
+    }
     None
 }
 
@@ -913,6 +927,10 @@ fn expand_ids(ck: &Checker, s: &StateRef, sb: &[u8], lvl: u32, fps: &FpSet, loca
         return Some(Event::Check);
     }
     out.src.push((n as u64 + extra, (out.ent.len() - first) as u32));
+    if flags.coverage {
+        out.acts.extend(rows.meta.found[..n].iter().map(|f| f.act));
+        out.nacts.push(n as u32);
+    }
     None
 }
 
@@ -949,6 +967,7 @@ fn expand_init(ck: &Checker, s: &StateRef, local: &mut FpSet, out: &mut ChunkOut
         }
     }
     out.src.push((1, (fp.is_some() && unseen) as u32));
+    out.nacts.push(0);
     None
 }
 
@@ -1218,6 +1237,8 @@ fn merge_chunk(ck: &mut Checker, de: &RefCell<De>, c: &ChunkOut, upto: usize, a:
 struct At {
     ent: usize,
     byte: usize,
+    /// in `ChunkOut::acts`
+    act: usize,
 }
 /// `merge_chunk` for state `k` of the chunk alone, whose successors start `at` (which moves past them).
 #[allow(clippy::too_many_arguments)]
@@ -1227,6 +1248,7 @@ fn merge_state(ck: &mut Checker, de: &RefCell<De>, c: &ChunkOut, k: usize, at: &
     let sid = a + c.start + k;
     let (generated, entries) = c.src[k];
     ck.generated += generated;
+    count_acts(ck, c, k, &mut at.act);
     let mut fresh = 0u32;
     for _ in 0..entries {
         let e = &c.ent[at.ent];
@@ -1270,6 +1292,18 @@ fn merge_state(ck: &mut Checker, de: &RefCell<De>, c: &ChunkOut, k: usize, at: &
     }
     ck.note_outdeg(fresh);
 }
+/// `-coverage`: the successors of state `k` of a chunk, counted per action; `at` moves past them.
+#[inline]
+fn count_acts(ck: &mut Checker, c: &ChunkOut, k: usize, at: &mut usize) {
+    if ck.act_generated.is_empty() {
+        return;
+    }
+    let n = c.nacts[k] as usize;
+    for &a in &c.acts[*at..*at + n] {
+        crate::checker::count_act(&mut ck.act_generated, a as usize);
+    }
+    *at += n;
+}
 /// `merge_chunk` into the checker's own fingerprint set.
 #[allow(clippy::too_many_arguments)]
 fn merge_chunk_seq(ck: &mut Checker, de: &RefCell<De>, c: &ChunkOut, upto: usize, a: usize, lvl: u32, record: bool, found: &mut Batch) {
@@ -1308,7 +1342,7 @@ pub struct Par {
 
 /// Called once before the search loop.
 fn flags_of(ck: &Checker) -> Flags {
-    Flags { check_deadlock: ck.opts.check_deadlock, record: ck.opts.record_graph, keep_states: ck.succ_state.is_some() }
+    Flags { check_deadlock: ck.opts.check_deadlock, record: ck.opts.record_graph, keep_states: ck.succ_state.is_some(), coverage: !ck.act_generated.is_empty() }
 }
 pub fn prepare(ck: &mut Checker) {
     if let Some(cfg) = ck.opts.par.clone() {
@@ -1732,10 +1766,12 @@ impl Par {
         for (ci, c) in chunks.iter().enumerate() {
             debug_assert!(c.bytes.is_empty(), "a numbered level has no encodings");
             let mut ei = 0;
+            let mut ai = 0;
             for k in 0..states[ci] {
                 let sid = a + c.start + k;
                 let (generated, entries) = c.src[k];
                 ck.generated += generated;
+                count_acts(ck, c, k, &mut ai);
                 let mut fresh = 0u32;
                 for _ in 0..entries {
                     let e = &c.ent[ei];

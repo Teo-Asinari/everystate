@@ -21,6 +21,21 @@ pub struct Outdegree {
     pub p95: u32,
     pub max: u32,
 }
+/// One line of the coverage statistics (`-coverage`): the initial predicate, or an action definition
+/// with every instance of it together, as TLC counts them.
+pub struct ActionCoverage {
+    pub name: String,
+    /// where its definition's left-hand side is written
+    pub loc: Loc,
+    pub module: String,
+    /// see `ActionDef::part`
+    pub part: Option<Loc>,
+    pub init: bool,
+    /// distinct states it found first
+    pub distinct: u64,
+    /// states it generated, new or not
+    pub generated: u64,
+}
 pub struct CheckResult {
     pub status: &'static str,
     pub name: Option<String>,
@@ -48,6 +63,8 @@ pub struct CheckResult {
     pub init_distinct: u64,
     pub print_summary: bool,
     pub outdegree: Option<Outdegree>,
+    /// per-action counts, when `CheckOptions::coverage` is set
+    pub coverage: Option<Vec<ActionCoverage>>,
 }
 
 /// Progress notifications (the CLI prints TLC's progress messages from these).
@@ -90,6 +107,8 @@ pub struct CheckOptions {
     /// Where the states are kept; None = in memory. With a store the search runs on one worker, on
     /// values and without the step cache (see `Checker::ext`).
     pub store: Option<Box<dyn crate::store::StateStore>>,
+    /// count the successors each action generates (`-coverage`); see `Checker::coverage`
+    pub coverage: bool,
 }
 
 /// How to run the search on several threads. Every worker thread builds its own copy of the model
@@ -681,6 +700,8 @@ pub struct Checker<'a> {
     pub generated: u64,
     pub init_generated: u64,
     pub init_distinct: u64,
+    /// `-coverage`: successors generated per action (indexed as `model.actions`); empty without it
+    pub(crate) act_generated: Vec<u64>,
     pub head: usize,
     pub depth: u32,
     nvars: usize,
@@ -745,6 +766,14 @@ pub const NO_PARENT: u32 = u32::MAX;
 
 /// The state store could not take a state: the search stops with what the provider said.
 #[cold]
+/// `-coverage`: one more successor of action `ai` (nothing without the option: `counts` is empty).
+#[inline]
+pub(crate) fn count_act(counts: &mut [u64], ai: usize) {
+    if let Some(n) = counts.get_mut(ai) {
+        *n += 1;
+    }
+}
+
 fn store_failed(e: String) -> R<()> {
     Err(Box::new(Fail::Check { status: "error", message: format!("The state store failed: {}", e) }))
 }
@@ -754,6 +783,7 @@ impl<'a> Checker<'a> {
         let ev = model.ev;
         let ext = opts.store.take().map(|p| Box::new(crate::store::Stored::new(p, model.vars.len())));
         let opts_record = opts.record_graph;
+        let opts_coverage = opts.coverage;
         crate::hashcons::reset();
         ev.stats.active.set(true);
         ev.stats.check_deadlock.set(opts.check_deadlock);
@@ -807,6 +837,7 @@ impl<'a> Checker<'a> {
             generated: 0,
             init_generated: 0,
             init_distinct: 0,
+            act_generated: if opts_coverage { vec![0; model.actions.len()] } else { vec![] },
             head: 0,
             depth: 0,
             nvars: model.vars.len(),
@@ -1134,7 +1165,47 @@ impl<'a> Checker<'a> {
             init_distinct: self.init_distinct,
             print_summary: true,
             outdegree: self.outdegree(),
+            coverage: self.coverage(),
         }
+    }
+
+    /// The coverage statistics so far: per action definition, the distinct states it found first (from
+    /// `act`, which every search keeps for the traces, so the same with any number of workers) and the
+    /// successors it generated. In the order the definitions are written. None without `-coverage`.
+    pub fn coverage(&self) -> Option<Vec<ActionCoverage>> {
+        if self.act_generated.is_empty() {
+            return None;
+        }
+        let acts = &self.model.actions;
+        let mut found = vec![0u64; acts.len()];
+        for &a in &self.act {
+            if a >= 0 {
+                found[a as usize] += 1;
+            }
+        }
+        let mut out: Vec<ActionCoverage> = vec![];
+        for (i, a) in acts.iter().enumerate() {
+            if a.empty_domain {
+                continue;
+            }
+            let (loc, module, part) = match &a.def {
+                Some(d) => (d.head, d.module.clone(), d.part),
+                None => (a.loc, a.module.clone(), None),
+            };
+            match out.iter_mut().find(|c| c.name == a.name && c.loc == loc && c.module == module && c.part == part) {
+                Some(c) => {
+                    c.distinct += found[i];
+                    c.generated += self.act_generated[i];
+                }
+                None => out.push(ActionCoverage { name: a.name.clone(), loc, module, part, init: false, distinct: found[i], generated: self.act_generated[i] }),
+            }
+        }
+        out.sort_by(|x, y| (&x.module, x.loc, x.part).cmp(&(&y.module, y.loc, y.part)));
+        if let (Some((loc, module)), Some(p)) = (&self.model.init_def, self.model.inits.first()) {
+            let init = ActionCoverage { name: p.name.clone(), loc: *loc, module: module.clone(), part: None, init: true, distinct: self.init_distinct, generated: self.init_generated };
+            out.insert(0, init);
+        }
+        Some(out)
     }
     pub fn error(&self, message: String, trace: Option<Vec<TraceStep>>) -> CheckResult {
         let mut r = self.result("error");
@@ -2063,6 +2134,7 @@ impl<'a> Checker<'a> {
                     let seen = row_fps[i].is_some_and(|fp| self.fps.contains(fp));
                     if seen && !props {
                         self.generated += 1;
+                        count_act(&mut self.act_generated, ai);
                         continue;
                     }
                     // a new state (or one to be told so from its values): its row, built now if it is a
@@ -2087,6 +2159,7 @@ impl<'a> Checker<'a> {
                         continue;
                     }
                     self.generated += 1;
+                    count_act(&mut self.act_generated, ai);
                     let r = idrows.borrow();
                     let row: &[crate::hashcons::Id] = r.row(i, nv).unwrap_or(&recipe_row);
                     if seen {
@@ -2132,6 +2205,7 @@ impl<'a> Checker<'a> {
                     StateData::new(row.iter().map(|&x| r.value(x)).collect())
                 } else if flat {
                     self.generated += 1;
+                    count_act(&mut self.act_generated, ai);
                     let row = &rows[i * nv..(i + 1) * nv];
                     match self.row_fingerprint(&s, &pterms, row) {
                         // seen before: only an action property looks at this successor, in a state that
@@ -2156,6 +2230,7 @@ impl<'a> Checker<'a> {
                     StateData::new(row.to_vec())
                 } else {
                     self.generated += 1;
+                    count_act(&mut self.act_generated, ai);
                     succs[i].clone()
                 };
                 ev.stats.generated.set(self.generated as i64);

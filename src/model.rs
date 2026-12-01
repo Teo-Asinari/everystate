@@ -22,8 +22,22 @@ pub struct Action {
     pub param_vals: Vec<(String, Value)>,
     pub loc: Loc,
     pub module: String,
+    /// The definition the action comes from, as TLC's coverage statistics name it. None when it has none.
+    pub def: Option<ActionDef>,
+    /// An existential quantifier over an empty set: kept, and never enabled. TLC makes no action of it.
+    pub empty_domain: bool,
     pub e: N,
     pub ctx: C,
+}
+/// What TLC's coverage statistics count an action under: every instance of `A(p)` together.
+#[derive(Clone, PartialEq)]
+pub struct ActionDef {
+    /// where the left-hand side of the definition is written, and its module
+    pub head: Loc,
+    pub module: String,
+    /// where the action is written, when it is not the whole body of the definition (under a LET, or
+    /// one disjunct of it); TLC prints it after the name, and counts each such part apart
+    pub part: Option<Loc>,
 }
 pub struct PostCond {
     pub possible: bool,
@@ -51,6 +65,8 @@ pub struct Model {
     pub alias: Option<Pred>,
     pub postconditions: Vec<PostCond>,
     pub check_deadlock: bool,
+    /// the definition of the initial predicate (its left-hand side and module), when there is one
+    pub init_def: Option<(Loc, String)>,
 }
 
 /// The standard modules TLC loads whatever the specification extends.
@@ -98,6 +114,7 @@ struct Builder {
     fairness: Vec<Pred>,
     live_props: Vec<Pred>,
     next_pred: Option<(N, C, String)>,
+    init_def: Option<(Loc, String)>,
 }
 
 fn is_tla(e: &Fail) -> bool {
@@ -125,6 +142,10 @@ impl Builder {
                     let (an, args, r) = app_parts(e).unwrap();
                     let nm2 = if args.is_empty() && !matches!(r, Res::Local) { an.to_string() } else { nm.to_string() };
                     if self.lvl(b, &c) <= 1 {
+                        if let Res::Def(rd) = r {
+                            let d = rd.resolved();
+                            self.init_def = Some((d.head, d.module.to_string()));
+                        }
                         self.inits.push(Pred { name: nm2, e: b, ctx: c });
                         return Ok(());
                     }
@@ -185,6 +206,7 @@ impl Builder {
 
     fn split(&mut self, e: N, ctx: &C, nm: &str, def: Option<&'static Def>, module: &str) -> R<()> {
         let ev = self.ev;
+        let mut empty_domain = false;
         match &e.e {
             E::Let { defs, body } => return self.split(body, &ev.bind_let(defs, ctx), nm, def, module),
             E::App { .. } => {
@@ -211,7 +233,7 @@ impl Builder {
                                 Err(x) => return Err(x),
                             }
                         }
-                        self.actions.push(Action { name: an.to_string(), params: String::new(), param_vals: vec![], loc: e.loc, module: module.to_string(), e, ctx: ctx.clone() });
+                        self.actions.push(Action { name: an.to_string(), params: String::new(), param_vals: vec![], loc: e.loc, module: module.to_string(), def: Some(ActionDef { head: d.head, module: d.module.to_string(), part: None }), empty_domain: false, e, ctx: ctx.clone() });
                         return Ok(());
                     }
                 }
@@ -223,6 +245,7 @@ impl Builder {
                         ctxs.push(c.clone());
                         Ok(false)
                     })?;
+                    empty_domain = ctxs.is_empty();
                     if !ctxs.is_empty() {
                         for c in &ctxs {
                             self.split(body, c, nm, def, module)?;
@@ -247,7 +270,12 @@ impl Builder {
             _ => {}
         }
         let (params, param_vals) = self.param_str(def, ctx);
-        self.actions.push(Action { name: nm.to_string(), params, param_vals, loc: e.loc, module: module.to_string(), e, ctx: ctx.clone() });
+        let def_at = def.map(|d| ActionDef {
+            head: d.head,
+            module: d.module.to_string(),
+            part: if d.body.get().is_some_and(|b| b.loc == e.loc) { None } else { Some(e.loc) },
+        });
+        self.actions.push(Action { name: nm.to_string(), params, param_vals, loc: e.loc, module: module.to_string(), def: def_at, empty_domain, e, ctx: ctx.clone() });
         Ok(())
     }
 
@@ -498,7 +526,7 @@ pub fn build_model(root_name: &str, resolve: SourceResolver, cfg: &Config, host:
         }
     }
 
-    let mut b = Builder { ev, inits: vec![], actions: vec![], invariants: vec![], implied_inits: vec![], implied_actions: vec![], fairness: vec![], live_props: vec![], next_pred: None };
+    let mut b = Builder { ev, inits: vec![], actions: vec![], invariants: vec![], implied_inits: vec![], implied_actions: vec![], fairness: vec![], live_props: vec![], next_pred: None, init_def: None };
     let mut constraints = vec![];
     let mut action_constraints = vec![];
     let mut postconditions = vec![];
@@ -582,6 +610,10 @@ pub fn build_model(root_name: &str, resolve: SourceResolver, cfg: &Config, host:
     } else {
         if let Some(i) = &cfg.init {
             let d = get_def(i, "initial predicate")?;
+            if let Sym::Def(dd) = d {
+                let dd = dd.resolved();
+                b.init_def = Some((dd.head, dd.module.to_string()));
+            }
             b.inits.push(Pred { name: i.clone(), e: mk_app(i, d), ctx: None });
         }
         if let Some(nx) = &cfg.next {
@@ -686,6 +718,8 @@ pub fn build_model(root_name: &str, resolve: SourceResolver, cfg: &Config, host:
         }
     }
 
+    // (TLC names one initial predicate; with several conjuncts the line is left out)
+    let init_def = if b.inits.len() == 1 { b.init_def.take() } else { None };
     Ok(Model {
         root_name: root_name.to_string(),
         root,
@@ -706,6 +740,7 @@ pub fn build_model(root_name: &str, resolve: SourceResolver, cfg: &Config, host:
         alias,
         postconditions,
         check_deadlock: cfg.check_deadlock.unwrap_or(true),
+        init_def,
     })
 }
 

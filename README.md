@@ -272,6 +272,7 @@ everystate [options] SPEC[.tla]
   -dump dot,actionlabels FILE   write the state graph
   -workers N|auto  search with N threads
   -store sqlite:FILE   keep the states in a SQLite database (a build with --features sqlite)
+  -coverage N      at the end, per action: distinct states found and states generated
 ```
 
 Exit status: 0 success, 10 assumption, 11 deadlock, 12 safety, 13 liveness, 150 parse error,
@@ -336,6 +337,16 @@ states share it holds 40 to 65 bytes per distinct state (the fingerprint twice, 
 action), with any number of workers: 732 MB for a 14-million-state model. A counterexample's states
 are found again by taking its steps. With temporal properties or `-dump` the states and the graph
 are all in memory.
+
+## Coverage
+
+`-coverage N` prints TLC's coverage statistics once the check ends (or stops on a violation): per action
+definition, all its instances together, the distinct states it found first and the states it generated,
+with TLC's text and `-tool` codes; `-json` adds a `coverage` array. An action that never fires shows `0:0`,
+which says that part of the model was never explored. TLC's value of N, minutes between reports, is
+accepted; the report comes once, at the end. Not printed: TLC's counts per subexpression and its list of
+the invariants and properties checked. The counts are the same with any number of workers (TLC credits a
+state to whichever worker's action reaches it first, so its own per-action distinct counts can vary).
 
 ## Not supported
 

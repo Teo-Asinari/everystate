@@ -464,6 +464,7 @@ impl Parser {
         } else {
             return self.fail("Expected a definition or declaration");
         }
+        let head = [t.line, t.col, self.last.line, self.last.ec];
         self.expect_op("==")?;
         if self.iskw("INSTANCE") {
             let mut inst = self.parse_instance()?;
@@ -477,7 +478,7 @@ impl Parser {
             let loc = body.loc;
             body = Node::new(loc, E::FnDef { bounds: b, body: Box::new(body), recname: Some(name(&nm)), is_rec: Cell::new(false) });
         }
-        Ok(LetDef::Def(DefNode { name: name(&nm), params, body, local: false, loc: [t.line, t.col, self.last.line, self.last.ec], closed: Cell::new(-1), cval: Default::default() }))
+        Ok(LetDef::Def(DefNode { name: name(&nm), params, body, local: false, loc: [t.line, t.col, self.last.line, self.last.ec], head, closed: Cell::new(-1), cval: Default::default() }))
     }
 
     // ---------- proofs (parsed and discarded) ----------

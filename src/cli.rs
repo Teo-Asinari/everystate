@@ -223,6 +223,23 @@ pub fn result_json_with(model: &Model, res: &CheckResult, extended: bool, counts
         json_str(m, &mut o);
     }
     o.push_str(counts);
+    if let Some(cov) = &res.coverage {
+        o.push_str(",\"coverage\":[");
+        for (i, c) in cov.iter().enumerate() {
+            if i > 0 {
+                o.push(',');
+            }
+            o.push_str("{\"action\":");
+            json_str(&c.name, &mut o);
+            o.push_str(",\"module\":");
+            json_str(&c.module, &mut o);
+            if c.init {
+                o.push_str(",\"init\":true");
+            }
+            o.push_str(&format!(",\"line\":{},\"distinct\":{},\"generated\":{}}}", c.loc[0], c.distinct, c.generated));
+        }
+        o.push(']');
+    }
     if let Some(l) = res.loop_to {
         o.push_str(&format!(",\"loopTo\":{}", l));
     }
@@ -364,7 +381,7 @@ impl Events for CliEvents<'_> {
     }
 }
 
-const USAGE: &str = concat!("everystate ", env!("CARGO_PKG_VERSION"), " - a TLA+ model checker (TLC-compatible command line)\n\nUsage: everystate [options] SPEC[.tla]\n\n  -config FILE        configuration file (default: SPEC.cfg)\n  -deadlock           do not check for deadlock\n  -simulate [num=N][,file=PREFIX]   random simulation: generate N behaviors instead of all states\n                      (without num=N it runs until an error is found; with -json the default is 1000)\n  -depth N            simulation: maximal length of a behavior (default 100)\n  -seed N, -aril N    simulation: seed of the random choices (the same seed repeats the run)\n  -tool               machine-readable output (TLC's -tool message framing)\n  -dump [dot[,actionlabels]] FILE   write the reachable state graph\n  -json               print a single JSON result object instead of TLC-style output\n  -workers N|auto     search with N threads (auto: one per core); the result is the same as with 1\n  -store sqlite:FILE  keep the states found in the SQLite database FILE instead of in memory\n                      (one worker; needs a build with the sqlite feature)\n  -lncheck default|final|off   when temporal properties are checked: during the search and at the\n                      end (default), at the end only (final), never (off)\n  -fp N, -metadir DIR, ...   accepted for compatibility\n\n       everystate conform [options] -trace TRACE SPEC[.tla]\n\n  checks that a recorded run of the real system (JSON Lines) is a behaviour of the spec;\n  exit status 0 conforms, 20 does not conform (see: everystate conform -help)\n\nExit status: 0 success, 10 assumption, 11 deadlock, 12 safety, 13 liveness, 150 parse error, 151 config error.\n");
+const USAGE: &str = concat!("everystate ", env!("CARGO_PKG_VERSION"), " - a TLA+ model checker (TLC-compatible command line)\n\nUsage: everystate [options] SPEC[.tla]\n\n  -config FILE        configuration file (default: SPEC.cfg)\n  -deadlock           do not check for deadlock\n  -simulate [num=N][,file=PREFIX]   random simulation: generate N behaviors instead of all states\n                      (without num=N it runs until an error is found; with -json the default is 1000)\n  -depth N            simulation: maximal length of a behavior (default 100)\n  -seed N, -aril N    simulation: seed of the random choices (the same seed repeats the run)\n  -tool               machine-readable output (TLC's -tool message framing)\n  -dump [dot[,actionlabels]] FILE   write the reachable state graph\n  -json               print a single JSON result object instead of TLC-style output\n  -workers N|auto     search with N threads (auto: one per core); the result is the same as with 1\n  -store sqlite:FILE  keep the states found in the SQLite database FILE instead of in memory\n                      (one worker; needs a build with the sqlite feature)\n  -lncheck default|final|off   when temporal properties are checked: during the search and at the\n                      end (default), at the end only (final), never (off)\n  -coverage N         at the end, per action: the distinct states it found and the states it\n                      generated (TLC's coverage statistics, without the counts per subexpression)\n  -fp N, -metadir DIR, ...   accepted for compatibility\n\n       everystate conform [options] -trace TRACE SPEC[.tla]\n\n  checks that a recorded run of the real system (JSON Lines) is a behaviour of the spec;\n  exit status 0 conforms, 20 does not conform (see: everystate conform -help)\n\nExit status: 0 success, 10 assumption, 11 deadlock, 12 safety, 13 liveness, 150 parse error, 151 config error.\n");
 
 /// `-store sqlite:FILE`: the provider that keeps the states in that database.
 #[cfg(feature = "sqlite")]
@@ -452,6 +469,7 @@ pub fn run_cli(argv: &[String], host: HostRef, library_paths: &[String]) -> i32 
     let mut sim = crate::simulate::SimArgs::default();
     // -store sqlite:FILE: the database the states are kept in; None = memory
     let mut store_file: Option<String> = None;
+    let mut coverage = false;
     let mut ignored: Vec<&str> = vec![];
     let mut i = 0;
     while i < argv.len() {
@@ -481,6 +499,12 @@ pub fn run_cli(argv: &[String], host: HostRef, library_paths: &[String]) -> i32 
             "-config" => {
                 i += 1;
                 config = argv.get(i).cloned();
+            }
+            "-coverage" => {
+                // TLC's value is the interval in minutes between reports; here the statistics are
+                // reported once, at the end of the check
+                i += 1;
+                coverage = true;
             }
             "-lncheck" => {
                 // TLC (TLC.java, TLCGlobals.doLiveness): the value is lower-cased; final and seqfinal check
@@ -763,7 +787,7 @@ pub fn run_cli(argv: &[String], host: HostRef, library_paths: &[String]) -> i32 
             return finish(151);
         }
     };
-    let (res, checker) = model_check(&model, CheckOptions { check_deadlock: deadlock && model.check_deadlock, record_graph: dump.is_some(), lncheck, par, store }, &mut events);
+    let (res, checker) = model_check(&model, CheckOptions { check_deadlock: deadlock && model.check_deadlock, record_graph: dump.is_some(), lncheck, par, store, coverage }, &mut events);
     let first = events.first;
     if let Some(d) = &dump {
         if let Err(e) = write_dump(&model, &checker, d, &host) {
@@ -913,6 +937,22 @@ fn exp1(p: f64) -> String {
     s.replace('e', "E")
 }
 
+/// TLC's coverage statistics (`-coverage`), one line per action: the distinct states it found first, and
+/// the states it generated. TLC also prints a count per subexpression, and the invariants and
+/// properties checked; those are not printed.
+fn print_coverage(rep: &Reporter, res: &CheckResult) {
+    let Some(cov) = &res.coverage else {
+        return;
+    };
+    rep.msg(2201, 0, &format!("The coverage statistics at {}", rep.now()));
+    for c in cov {
+        let part = c.part.map(|l| format!(" ({} {} {} {})", l[0], l[1], l[2], l[3])).unwrap_or_default();
+        let code = if c.init { 2773 } else { 2772 };
+        rep.msg(code, 0, &format!("<{} {}{}>: {}:{}", c.name, loc_str(&c.loc, &c.module), part, c.distinct, c.generated));
+    }
+    rep.msg(2202, 0, "End of statistics.");
+}
+
 pub(crate) fn report(rep: &Reporter, model: &Model, res: &CheckResult, t0: f64) {
     let progress_line = || {
         let mins = ((rep.host.now_ms() - t0) / 60000.0).max(1e-6);
@@ -932,6 +972,7 @@ pub(crate) fn report(rep: &Reporter, model: &Model, res: &CheckResult, t0: f64) 
         );
     };
     let summary = || {
+        print_coverage(rep, res);
         if rep.tool {
             progress_line();
         }
@@ -1003,6 +1044,7 @@ pub(crate) fn report(rep: &Reporter, model: &Model, res: &CheckResult, t0: f64) 
                 return; // simulation prints its own statistics
             }
             rep.msg(2267, 0, &format!("Finished checking temporal properties in 00s at {}", rep.now()));
+            print_coverage(rep, res);
             if rep.tool {
                 progress_line();
             }

@@ -47,6 +47,9 @@ pub struct Def {
     pub module: Name,
     pub local: bool,
     pub loc: Loc,
+    /// where the left-hand side `Op(p, q)` is written (TLC names a definition by it in the coverage
+    /// statistics); `loc` when it is not known
+    pub head: Loc,
     pub builtin: Cell<Option<&'static Builtin>>,
     pub inst: Option<Inst>,
     pub cache: RefCell<Option<Value>>,
@@ -64,6 +67,7 @@ impl Def {
             module,
             local,
             loc,
+            head: loc,
             builtin: Cell::new(None),
             inst: None,
             cache: RefCell::new(None),
@@ -341,7 +345,9 @@ impl Loader {
                     }
                 }
                 Unit::Def(dn) => {
-                    let def = leak(Def::new(dn.name, dn.params.clone(), Some(&dn.body), me, dn.local, dn.loc));
+                    let mut def = Def::new(dn.name, dn.params.clone(), Some(&dn.body), me, dn.local, dn.loc);
+                    def.head = dn.head;
+                    let def = leak(def);
                     add(&mut info, outer, me, dn.name, Sym::Def(def), dn.local, dn.loc)?;
                     info.own_defs.push(def);
                 }

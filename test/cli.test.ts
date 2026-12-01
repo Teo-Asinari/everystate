@@ -229,3 +229,36 @@ test('an action property is reported the same when its steps are remembered', as
   }
   fs.rmSync(dir, { recursive: true });
 });
+
+// -coverage: TLC's coverage statistics, one line per action definition (its instances together): distinct
+// states it found first and states it generated. The expected lines are what TLC 2.19 prints for this
+// module; an action under a LET carries its own position, one that never fires counts 0:0, and an
+// existential over an empty set is no action at all. The counts are the same with any number of workers.
+test('-coverage prints per-action statistics as TLC does', async () => {
+  const fs = await import('node:fs'), os = await import('node:os');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'everystate-coverage-'));
+  fs.writeFileSync(path.join(dir, 'Coverage.tla'), [
+    '---- MODULE Coverage ----', 'EXTENDS Naturals', 'VARIABLES x, y', 'Init == x = 0 /\\ y = 0',
+    "Inc(d) == x < 3 /\\ x' = x + d /\\ UNCHANGED y", "Flip == LET z == 1 - y IN y' = z /\\ UNCHANGED x",
+    "Never == x > 10 /\\ x' = 0 /\\ UNCHANGED y", 'Next == \\/ \\E d \\in {1, 2} : Inc(d)', '        \\/ Flip',
+    '        \\/ Never', "        \\/ \\E e \\in {} : x' = e /\\ UNCHANGED y", '====', ''].join('\n'));
+  fs.writeFileSync(path.join(dir, 'Coverage.cfg'), 'INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n');
+  const expected = [
+    '<Init line 4, col 1 to line 4, col 4 of module Coverage>: 1:1',
+    '<Inc line 5, col 1 to line 5, col 6 of module Coverage>: 4:12',
+    '<Flip line 6, col 1 to line 6, col 4 of module Coverage (6 27 6 47)>: 5:10',
+    '<Never line 7, col 1 to line 7, col 5 of module Coverage>: 0:0',
+  ].join('\n');
+  const block = (out: string) => out.match(/The coverage statistics at [^\n]*\n([\s\S]*?)\nEnd of statistics\.\n/)?.[1];
+  const check = (...args: string[]) => spawnSync(bin, [...args, 'Coverage.tla'], { cwd: dir, encoding: 'utf8' });
+  for (const w of ['1', '4']) {
+    const r = check('-coverage', '1', '-workers', w);
+    assert.equal(r.status, 0);
+    assert.equal(block(r.stdout), expected, r.stdout);
+    assert.match(r.stdout, /End of statistics\.\n23 states generated, 10 distinct states found/);
+  }
+  assert.doesNotMatch(check().stdout, /coverage statistics/);
+  const j = JSON.parse(check('-coverage', '1', '-json').stdout);
+  assert.deepEqual(j.coverage.map((c: any) => [c.action, c.distinct, c.generated]), [['Init', 1, 1], ['Inc', 4, 12], ['Flip', 5, 10], ['Never', 0, 0]]);
+  fs.rmSync(dir, { recursive: true, force: true });
+});
