@@ -1,5 +1,14 @@
 # everystate
 
+## 0.4.7
+
+### Patch Changes
+
+- 8664e54: Models with an action property (`[][A]_v`, also the step part of a refinement such as `Abs!Spec`) check much faster. A property is no longer evaluated on every step: it is evaluated once for each combination of the values it reads, and the search keeps its fast path. On a 1.36-million-state Philosophers model with a property over one variable, one worker goes from 20 s to 9 s and four workers from 6.4 s to 3.1 s, the same as without the property. A property that reads most of the state, or one that uses ENABLED, still costs an evaluation per step. Results are unchanged.
+- 8888020: `checkAsync` hands its worker thread the compiled WebAssembly module instead of letting every worker compile its own, and so uses the module given to `init()`. A process that calls it many times no longer keeps growing: over 10,000 calls on a small specification resident memory levels off at 113 MB after 4,000 calls, where it was 145 MB and still rising, and a call takes 61 ms instead of 110 ms. `check` already ran every call in a new instance: 2,000 checks in one process stay at 85 MB in Node 22 and 71 MB in Bun, and a check does not depend on the checks before it; both are now tested. The Rust crate remains one check per process, as the command is, which the README and ARCHITECTURE.md now say.
+- c4f6d60: `everystate conform` checks the `PROPERTY` entries of the configuration, not only its `INVARIANT`s: an action property `[][A]_v` on every step of the recorded behaviour, unlogged steps included, and a state predicate on its initial state. A run that violates one is reported with the behaviour up to that point and exit status 13 (`-json`: status `property`), where it used to pass. When the trace matches several behaviours of the spec, that is a verdict only if every one of them has a violation; otherwise the run conforms and a note says so. Temporal formulas (liveness, fairness) cannot be checked on a finite run: a pass now names them in a note.
+- d9d2b84: A violated part of a PROPERTY is named as TLC names it. A conjunct or the body of a quantifier that has no name of its own is called by where it is written (`Action property line 8, col 15 to line 8, col 26 of module M is violated.`); before, the message gave the name of the whole property. A part that is the name of a definition is still called by that name.
+
 ## 0.4.6
 
 ### Patch Changes
